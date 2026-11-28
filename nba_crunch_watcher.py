@@ -956,6 +956,7 @@ def build_final_recap(
     summary: dict[str, Any],
     last_seq: int,
     summarizer: GeminiSummarizer | None = None,
+    recent_updates: list[str] | None = None,
 ) -> tuple[str, str, int, bytes | None]:
     """Always build a proper Final wrap-up with FINAL team-logo banner (never 'Quiet minute')."""
     title = f"🏁 Final — {game.score_line()}"
@@ -971,6 +972,10 @@ def build_final_recap(
             fb_parts.append(f"<b>{team_badge(tm.abbr)} {html.escape(tm.name)}</b>\n" + "\n".join(f"• {html.escape(x)}" for x in tp))
     fallback_body = "\n\n".join(fb_parts)
 
+    prev_ctx = ""
+    if recent_updates:
+        prev_ctx = "EARLIER CRUNCH-TIME UPDATES ALREADY SENT (read-only background for narrative continuity):\n" + "\n---\n".join(recent_updates[-20:])
+
     raw_context = "\n\n".join(filter(None, [
         f"Final: {game.away.name} {game.away.score}, {game.home.name} {game.home.score} ({game.lead_summary()})",
         f"Quarter-by-quarter: {format_linescore_compact(game)}",
@@ -979,6 +984,7 @@ def build_final_recap(
             f"- {abbr}: " + " | ".join(performers.get(abbr, []))
             for abbr in (game.away.abbr, game.home.abbr)
         ),
+        prev_ctx,
         ("Closing Plays:\n" + "\n".join(f"- {rp}" for rp in recent_plays)) if recent_plays else "",
     ]))
     instruction = (
@@ -1056,7 +1062,7 @@ def build_minute_update(
 
     prev_ctx = ""
     if recent_updates:
-        prev_ctx = "Previous Updates Sent (for continuity — do NOT repeat already-reported plays, and DO account for every point/FT scored since the last score):\n" + "\n---\n".join(recent_updates[-2:])
+        prev_ctx = "EARLIER CRUNCH-TIME UPDATES ALREADY SENT (read-only background for narrative arc & continuity — DO NOT re-report older plays; summarize ONLY the new plays below, while accounting for every point/FT scored since the last score):\n" + "\n---\n".join(recent_updates[-20:])
 
     raw_context = "\n\n".join(filter(None, [
         f"Current State: {game.lead_summary()} ({period_lbl})",
@@ -1201,6 +1207,7 @@ def process_games(
     summary_fetcher=fetch_game_summary,
     summarizer: GeminiSummarizer | None = None,
     sync_retry_delay: float = 8.0,
+    is_initial_poll: bool = False,
 ) -> None:
     minute_batch: list[tuple[str, str]] = []
 
@@ -1215,10 +1222,15 @@ def process_games(
 
         if g.is_lakers:
             if g.is_final and not tr.lakers_final_sent:
-                title, body, banner = build_lakers_quarter_update(g, get_summary(), g.period, summarizer)
-                notifier.send(title, body, photo_bytes=banner)
-                tr.lakers_final_sent = True
-                tr.last_lakers_period_sent = max(tr.last_lakers_period_sent, g.period)
+                if is_initial_poll:
+                    log.info("Skipping already-final Lakers game (%s) on fresh runner startup.", g.short_name)
+                    tr.lakers_final_sent = True
+                    tr.last_lakers_period_sent = max(tr.last_lakers_period_sent, g.period)
+                else:
+                    title, body, banner = build_lakers_quarter_update(g, get_summary(), g.period, summarizer)
+                    notifier.send(title, body, photo_bytes=banner)
+                    tr.lakers_final_sent = True
+                    tr.last_lakers_period_sent = max(tr.last_lakers_period_sent, g.period)
             elif g.is_live:
                 completed = 0
                 if g.is_end_of_period and g.period >= 1:
@@ -1250,7 +1262,7 @@ def process_games(
                     # Seed reported foul trouble & rolling context from intro so we don't repeat them next minute
                     extract_foul_trouble(g, summ, reported_pf=tr.reported_foul_trouble)
                     tr.recent_updates.append(f"{strip_html_tags(title)}\n{strip_html_tags(body)}")
-                    tr.recent_updates = tr.recent_updates[-2:]
+                    tr.recent_updates = tr.recent_updates[-20:]
                 else:
                     res = build_minute_update(
                         g,
@@ -1270,11 +1282,11 @@ def process_games(
                         if home_wp is not None:
                             tr.last_home_win_pct = home_wp
                         tr.recent_updates.append(f"{strip_html_tags(title)}\n{strip_html_tags(body)}")
-                        tr.recent_updates = tr.recent_updates[-2:]
+                        tr.recent_updates = tr.recent_updates[-20:]
             elif tr.crunch_alerted:
                 log.info("Pausing minute updates for %s (margin %d > %d); silent Q4 watch.", g.short_name, g.margin, close_margin)
         elif g.is_final and tr.crunch_alerted and not tr.crunch_final_sent:
-            title, body, newest_seq, banner = build_final_recap(g, get_summary(), tr.last_play_seq, summarizer)
+            title, body, newest_seq, banner = build_final_recap(g, get_summary(), tr.last_play_seq, summarizer, recent_updates=tr.recent_updates)
             notifier.send(title, body, photo_bytes=banner)
             tr.last_play_seq, tr.crunch_final_sent = newest_seq, True
 
@@ -1290,6 +1302,7 @@ def run_watcher(args: argparse.Namespace) -> None:
     notifier = Notifier(dry_run=args.dry_run)
     summarizer = GeminiSummarizer(model=args.gemini_model)
     trackers: dict[str, GameTracker] = {}
+    is_initial_poll = True
     while True:
         wake_wait = seconds_until_wake_window(dt.datetime.now(UTC).astimezone(SGT), args.wake_hour, args.ignore_wake_window)
         if wake_wait > 0:
@@ -1301,7 +1314,8 @@ def run_watcher(args: argparse.Namespace) -> None:
             log.error("Scoreboard fetch error: %s", exc)
             time.sleep(120)
             continue
-        process_games(games, trackers, notifier, close_margin=args.margin, summarizer=summarizer)
+        process_games(games, trackers, notifier, close_margin=args.margin, summarizer=summarizer, is_initial_poll=is_initial_poll)
+        is_initial_poll = False
         sleep_secs, reason = compute_next_sleep_seconds(games, trackers, dt.datetime.now(UTC), args.margin, args.wake_hour, args.ignore_wake_window)
         if sleep_secs <= 0:
             log.info("Done for the day (%s).", reason)
