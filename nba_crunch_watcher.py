@@ -52,7 +52,7 @@ CRUNCH_POLL_SECONDS = 60
 # Official NBA Rule 5 intermission lengths: 15 min halftime; 2:30 local (3:30 national TV) quarter/OT breaks
 HALFTIME_SLEEP_SECONDS = 15 * 60
 QUARTER_BREAK_SLEEP_SECONDS = 150  # 2.5 minutes
-MAX_IDLE_WAIT_SECONDS = 4 * 3600  # Exit cleanly if no game is live and next tip is >4h away
+MAX_IDLE_WAIT_SECONDS = 75 * 60  # Exit cleanly if no game is live or tipping within 75 min (hourly cron re-checks)
 
 TEAM_EMOJI: dict[str, str] = {
     "ATL": "🦅", "BOS": "☘️", "BKN": "🕸️", "CHA": "🐝", "CHI": "🐂",
@@ -1193,9 +1193,14 @@ def compute_next_sleep_seconds(games: list[GameSnapshot], trackers: dict[str, Ga
                 candidates.append((90.0 if est <= 180 else min(18 * 60.0, max(120.0, est - 150.0)), f"Q3 ({g.short_name})"))
     if not candidates:
         return 300, "fallback"
+    if not any(g.is_live for g in games):
+        pre_games = [g for g in games if g.is_pre]
+        if not pre_games:
+            return 0, "all_final"
+        earliest_tip_secs = min((g.start_time_utc - now_utc).total_seconds() for g in pre_games)
+        if earliest_tip_secs > MAX_IDLE_WAIT_SECONDS:
+            return 0, f"no_game_within_75m (next tip in {earliest_tip_secs / 60.0:.0f}m)"
     best_wait, best_reason = min(candidates, key=lambda x: x[0])
-    if not any(g.is_live for g in games) and best_wait > MAX_IDLE_WAIT_SECONDS:
-        return 0, f"next_tip_too_far ({best_wait / 3600.0:.1f}h: {best_reason})"
     return max(60, int(best_wait)), best_reason
 
 
