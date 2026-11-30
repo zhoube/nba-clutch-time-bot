@@ -200,14 +200,14 @@ def strip_html_tags(text: str) -> str:
 
 
 def sanitize_telegram_html(text: str) -> str:
-    """Keep only Telegram-safe inline HTML tags (<b>, <i>, <code>) and escape stray <, >, &."""
+    """Keep only Telegram-safe inline HTML tags (<b>, <i>, <code>) and escape stray <, >, & without double-escaping."""
     text = re.sub(r"\*\*(.+?)\*\*", r"<b>\1</b>", text)
     placeholders: dict[str, str] = {}
     for idx, tag in enumerate(("<b>", "</b>", "<i>", "</i>", "<code>", "</code>")):
         token = f"__TG_TAG_{idx}__"
         placeholders[token] = tag
         text = text.replace(tag, token)
-    text = html.escape(text, quote=False)
+    text = html.escape(html.unescape(text), quote=False)
     for token, tag in placeholders.items():
         text = text.replace(token, tag)
     return text.strip()
@@ -374,9 +374,12 @@ class GeminiSummarizer:
             "• <b>Dame Time:</b> Damian Lillard drills a 26-foot three off a Jrue Holiday feed to stretch Portland's lead to 104–102.\n\n"
             f"LIVE DATA:\n{raw_context}"
         )
+        # Gemini 2.5/3/4 thinking models share maxOutputTokens between thinking and visible text.
+        # Keep a generous floor (2048) so thinking tokens never cut off the Telegram message mid-sentence.
+        effective_max_tokens = max(max_tokens, 2048)
         gen_cfg: dict[str, Any] = {
             "temperature": 0.65,
-            "maxOutputTokens": max_tokens,
+            "maxOutputTokens": effective_max_tokens,
         }
         if "gemini-4" in self.model or "gemini-3" in self.model or "gemini-2.5" in self.model:
             gen_cfg["thinkingConfig"] = {"thinkingLevel": "low"}
@@ -392,8 +395,13 @@ class GeminiSummarizer:
             try:
                 raw = self.post_fn(url, payload, {"Content-Type": "application/json", "User-Agent": USER_AGENT}, 35)
                 data = json.loads(raw.decode("utf-8"))
-                parts = data["candidates"][0]["content"]["parts"]
+                cand = data["candidates"][0]
+                finish_reason = str(cand.get("finishReason", ""))
+                parts = cand.get("content", {}).get("parts", [])
                 text = "".join(str(p.get("text", "")) for p in parts if not p.get("thought")).strip()
+                if finish_reason == "MAX_TOKENS":
+                    log.warning("Gemini model %s hit MAX_TOKENS (len=%d); trying fallback model.", model_name, len(text))
+                    continue
                 if text:
                     return sanitize_telegram_html(text)
             except Exception as exc:
