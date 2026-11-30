@@ -1221,8 +1221,9 @@ def process_games(
     summarizer: GeminiSummarizer | None = None,
     sync_retry_delay: float = 8.0,
     is_initial_poll: bool = False,
-) -> None:
+) -> bool:
     minute_batch: list[tuple[str, str]] = []
+    deferred_sync = False
 
     for g in games:
         tr = trackers.setdefault(g.game_id, GameTracker())
@@ -1296,6 +1297,8 @@ def process_games(
                             tr.last_home_win_pct = home_wp
                         tr.recent_updates.append(f"{strip_html_tags(title)}\n{strip_html_tags(body)}")
                         tr.recent_updates = tr.recent_updates[-20:]
+                    else:
+                        deferred_sync = True
             elif tr.crunch_alerted:
                 log.info("Pausing minute updates for %s (margin %d > %d); silent Q4 watch.", g.short_name, g.margin, close_margin)
         elif g.is_final and tr.crunch_alerted and not tr.crunch_final_sent:
@@ -1309,6 +1312,7 @@ def process_games(
         digest_title = f"🏀 Crunch-Time Digest ({len(minute_batch)} Games)"
         sections = [f"<b>{html.escape(t, quote=False)}</b>\n{b}" for t, b in minute_batch]
         notifier.send(digest_title, "\n\n".join(sections))
+    return deferred_sync
 
 
 def run_watcher(args: argparse.Namespace) -> None:
@@ -1321,20 +1325,27 @@ def run_watcher(args: argparse.Namespace) -> None:
         if wake_wait > 0:
             time.sleep(wake_wait)
             continue
+        loop_start = time.monotonic()
         try:
             games = fetch_scoreboard(args.date)
         except Exception as exc:
             log.error("Scoreboard fetch error: %s", exc)
             time.sleep(120)
             continue
-        process_games(games, trackers, notifier, close_margin=args.margin, summarizer=summarizer, is_initial_poll=is_initial_poll)
+        deferred_sync = process_games(games, trackers, notifier, close_margin=args.margin, summarizer=summarizer, is_initial_poll=is_initial_poll)
         is_initial_poll = False
         sleep_secs, reason = compute_next_sleep_seconds(games, trackers, dt.datetime.now(UTC), args.margin, args.wake_hour, args.ignore_wake_window)
         if sleep_secs <= 0:
             log.info("Done for the day (%s).", reason)
             break
-        log.info("Next check in %.1f min (%s).", sleep_secs / 60.0, reason)
-        time.sleep(sleep_secs)
+        if deferred_sync and sleep_secs >= CRUNCH_POLL_SECONDS:
+            adjusted_sleep = 15.0
+            reason = f"PBP sync retry ({reason})"
+        else:
+            elapsed = time.monotonic() - loop_start
+            adjusted_sleep = max(5.0, float(sleep_secs) - elapsed)
+        log.info("Next check in %.0fs (%s).", adjusted_sleep, reason)
+        time.sleep(adjusted_sleep)
 
 
 if __name__ == "__main__":
