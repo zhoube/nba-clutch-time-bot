@@ -43,7 +43,7 @@ DEFAULT_GEMINI_MODEL = "gemini-4-hydrogen"
 USER_AGENT = "NBACrunchWatcher/3.0 (+https://github.com/)"
 
 # Built-in Telegram topic target: "Sarah and Kelvin" supergroup -> "NBA" topic
-BUILTIN_TELEGRAM_TARGETS = ["-1002615344601:270"]
+BUILTIN_TELEGRAM_TARGETS: list[str] = []
 
 LAKERS_ABBR = "LAL"
 CLOSE_MARGIN_DEFAULT = 10
@@ -415,7 +415,7 @@ class GeminiSummarizer:
         return fallback
 
 
-def parse_telegram_targets(raw_env: str, builtins: list[str], group_only: bool = True) -> list[tuple[str, int | None]]:
+def parse_telegram_targets(raw_env: str, builtins: list[str], group_only: bool = False) -> list[tuple[str, int | None]]:
     combined: list[str] = []
     for item in [x.strip() for x in raw_env.split(",") if x.strip()] + list(builtins):
         chat_part = item.split(":", 1)[0].strip()
