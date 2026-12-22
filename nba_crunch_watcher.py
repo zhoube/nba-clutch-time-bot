@@ -42,11 +42,12 @@ GEMINI_API_BASE = "https://generativelanguage.googleapis.com/v1beta/models"
 DEFAULT_GEMINI_MODEL = "gemini-4-hydrogen"
 USER_AGENT = "NBACrunchWatcher/3.0 (+https://github.com/)"
 
-# Built-in Telegram topic target: "Sarah and Kelvin" supergroup -> "NBA" topic
+# Built-in Telegram targets (empty so delivery uses TELEGRAM_CHAT_ID secret, e.g. personal DM)
 BUILTIN_TELEGRAM_TARGETS: list[str] = []
 
 LAKERS_ABBR = "LAL"
 CLOSE_MARGIN_DEFAULT = 10
+CRUNCH_CLOCK_SECONDS_DEFAULT = 180  # Last 3:00 of Q4 (and all of OT)
 CRUNCH_POLL_SECONDS = 60
 
 # Official NBA Rule 5 intermission lengths: 15 min halftime; 2:30 local (3:30 national TV) quarter/OT breaks
@@ -1149,6 +1150,17 @@ def seconds_until_wake_window(now_sgt: dt.datetime, wake_hour_sgt: int, ignore_w
     return 0.0
 
 
+def is_in_crunch_window(
+    game: GameSnapshot,
+    close_margin: int,
+    crunch_clock_seconds: float = CRUNCH_CLOCK_SECONDS_DEFAULT,
+) -> bool:
+    """True when a live game is within close_margin in the final crunch_clock_seconds of Q4 or any OT."""
+    if not game.is_live or game.period < 4 or game.margin > close_margin:
+        return False
+    return game.period >= 5 or game.clock_seconds <= crunch_clock_seconds
+
+
 def q4_silent_watch_sleep(margin: int) -> tuple[int, str]:
     """Tiered silent Q4/OT polling intervals based on current point margin."""
     if margin <= 15:
@@ -1160,7 +1172,7 @@ def q4_silent_watch_sleep(margin: int) -> tuple[int, str]:
     return 300, f"Q4 silent watch 31+ pts (margin {margin})"
 
 
-def compute_next_sleep_seconds(games: list[GameSnapshot], trackers: dict[str, GameTracker], now_utc: dt.datetime, close_margin: int, wake_hour_sgt: int, ignore_wake_window: bool) -> tuple[int, str]:
+def compute_next_sleep_seconds(games: list[GameSnapshot], trackers: dict[str, GameTracker], now_utc: dt.datetime, close_margin: int, wake_hour_sgt: int, ignore_wake_window: bool, crunch_clock_seconds: float = CRUNCH_CLOCK_SECONDS_DEFAULT) -> tuple[int, str]:
     if not games:
         return 0, "no_games"
     if all(g.is_final for g in games):
@@ -1173,7 +1185,7 @@ def compute_next_sleep_seconds(games: list[GameSnapshot], trackers: dict[str, Ga
         if g.is_final:
             continue
         tr = trackers.setdefault(g.game_id, GameTracker())
-        if g.is_live and g.period >= 4 and g.margin <= close_margin:
+        if is_in_crunch_window(g, close_margin, crunch_clock_seconds):
             if g.is_end_of_period:
                 candidates.append((float(QUARTER_BREAK_SLEEP_SECONDS), f"pre-OT break ({g.short_name})"))
                 continue
@@ -1186,8 +1198,17 @@ def compute_next_sleep_seconds(games: list[GameSnapshot], trackers: dict[str, Ga
         elif g.is_live and g.is_end_of_period:
             candidates.append((float(QUARTER_BREAK_SLEEP_SECONDS), f"quarter break 2.5m ({g.short_name})"))
         elif g.is_live and g.period >= 4:
-            secs, lbl = q4_silent_watch_sleep(g.margin)
-            candidates.append((float(secs), f"{lbl} ({g.short_name})"))
+            if g.period == 4 and g.clock_seconds > crunch_clock_seconds:
+                est_to_crunch = (g.clock_seconds - crunch_clock_seconds) * 1.6
+                wait_to_crunch = 60.0 if est_to_crunch <= 150 else min(5 * 60.0, max(60.0, est_to_crunch - 90.0))
+                if g.margin <= close_margin:
+                    candidates.append((wait_to_crunch, f"Q4 pre-crunch watch ({g.short_name} {g.display_clock})"))
+                else:
+                    secs, lbl = q4_silent_watch_sleep(g.margin)
+                    candidates.append((max(float(secs), wait_to_crunch), f"{lbl} ({g.short_name})"))
+            else:
+                secs, lbl = q4_silent_watch_sleep(g.margin)
+                candidates.append((float(secs), f"{lbl} ({g.short_name})"))
         elif g.is_live and g.is_lakers:
             est = g.clock_seconds * 1.8
             candidates.append((60.0 if est <= 180 else min(15 * 60.0, max(120.0, est - 150.0)), f"Lakers Q{g.period}"))
@@ -1221,6 +1242,7 @@ def process_games(
     summarizer: GeminiSummarizer | None = None,
     sync_retry_delay: float = 8.0,
     is_initial_poll: bool = False,
+    crunch_clock_seconds: float = CRUNCH_CLOCK_SECONDS_DEFAULT,
 ) -> bool:
     minute_batch: list[tuple[str, str]] = []
     deferred_sync = False
@@ -1267,7 +1289,7 @@ def process_games(
                     tr.last_lakers_period_sent = completed
 
         if g.is_live and g.period >= 4:
-            if g.margin <= close_margin:
+            if is_in_crunch_window(g, close_margin, crunch_clock_seconds):
                 if not tr.crunch_alerted:
                     summ = get_summary()
                     title, body, last_seq, banner, home_wp = build_crunch_intro(g, summ, summarizer)
@@ -1332,9 +1354,9 @@ def run_watcher(args: argparse.Namespace) -> None:
             log.error("Scoreboard fetch error: %s", exc)
             time.sleep(120)
             continue
-        deferred_sync = process_games(games, trackers, notifier, close_margin=args.margin, summarizer=summarizer, is_initial_poll=is_initial_poll)
+        deferred_sync = process_games(games, trackers, notifier, close_margin=args.margin, summarizer=summarizer, is_initial_poll=is_initial_poll, crunch_clock_seconds=args.crunch_clock)
         is_initial_poll = False
-        sleep_secs, reason = compute_next_sleep_seconds(games, trackers, dt.datetime.now(UTC), args.margin, args.wake_hour, args.ignore_wake_window)
+        sleep_secs, reason = compute_next_sleep_seconds(games, trackers, dt.datetime.now(UTC), args.margin, args.wake_hour, args.ignore_wake_window, crunch_clock_seconds=args.crunch_clock)
         if sleep_secs <= 0:
             log.info("Done for the day (%s).", reason)
             break
@@ -1352,6 +1374,7 @@ if __name__ == "__main__":
     p = argparse.ArgumentParser(description="Adaptive NBA Close-Game & Lakers Watcher")
     p.add_argument("--date", help="Optional ESPN slate date (YYYYMMDD)")
     p.add_argument("--margin", type=int, default=CLOSE_MARGIN_DEFAULT)
+    p.add_argument("--crunch-clock", type=int, default=CRUNCH_CLOCK_SECONDS_DEFAULT, help="Q4 clock threshold in seconds for clutch time (default: 180 = 3:00)")
     p.add_argument("--wake-hour", type=int, default=10)
     p.add_argument("--ignore-wake-window", action="store_true")
     p.add_argument("--gemini-model", default=os.getenv("GEMINI_MODEL", DEFAULT_GEMINI_MODEL))
